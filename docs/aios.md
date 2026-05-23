@@ -24,7 +24,7 @@ AIOS 的基本判断是：当计算的主要形态从“确定性指令执行”
 2. 现阶段不要求完整重写所有设备驱动，只要求形成面向 NPU/GPU/CPU 的最小异构执行抽象。
 3. 现阶段不要求一次性实现完整知识图谱、梯度同步、分布式训练内核。
 4. 现阶段不追求“万能 Agent 平台”，优先解决单机推理运行时的核心路径。
-5. MVP 阶段不实现多模型自动路由，所有 `@model_entry` 默认绑定到单一 `default_model`。
+5. MVP 阶段不实现多模型自动路由，所有显式注册入口默认绑定到单一 `default_model`。
 
 ## 3. 核心设计原则
 
@@ -99,7 +99,7 @@ AIOS 采用五层架构：
 3. 多 Agent 编排。
 4. 长期记忆查询与回填。
 
-该层不直接控制底层硬件，也不直接管理 KV。它通过 `@model_entry` 和系统合约向生成层提交推理任务。
+该层不直接控制底层硬件，也不直接管理 KV。MVP 中它通过显式入口描述表和系统合约向生成层提交推理任务；后续若 Uya 支持自定义入口属性，再考虑收敛为 `@model_entry` 一类语法糖。
 
 ### 4.2 Generative Plane
 
@@ -187,18 +187,19 @@ AIOS 的主运行时所在层，负责：
 
 ### 5.5 VerifiedTemplate 与 BoundPrompt
 
-Prompt 安全边界拆分为两个对象：
+Prompt 安全边界拆分为两个运行时对象。MVP 中它们先作为普通库类型实现，而不是新的 Uya 类型修饰符：
 
-1. `VerifiedTemplate`：在编译期或装载期通过结构验证的模板，保证用户输入无法逃逸预定义语义边界。
+1. `VerifiedTemplate`：在模板装载期或系统启动期通过结构验证的模板，保证用户输入无法逃逸预定义语义边界。
 2. `BoundPrompt`：运行时将动态输入绑定到 `VerifiedTemplate` 后生成的 Prompt 实例。
 3. `BoundPrompt` 只保证“结构上不逃逸模板边界”，不保证动态输入本身无害；事实性、越狱和有害内容仍由运行时对齐引擎处理。
+4. 第二阶段再评估是否把模板安全属性上移到 Uya 类型系统或属性系统。
 
 ### 5.6 TokenStream
 
-`TokenStream` 表示流式生成输出：
+`TokenStream` 表示流式生成输出。它是 AIOS 运行时库对象，不是 Uya 语言内建类型：
 
-1. 支持逐 token 获取结果。
-2. 在整个 decode 生命周期内持有 `SessionLease` 或等价引用，保证流未结束时对应 KV 不会被回收。
+1. 对外至少提供 `next() -> Future<!TokenEvent>` 形式的逐 token 拉取接口。
+2. 在整个 decode 生命周期内持有运行时内部的 `SessionLease` 或等价引用计数句柄，保证流未结束时对应 KV 不会被回收。
 3. 支持完成信号、取消信号和错误传播。
 4. 支持显式 `close/cancel`，调用方断连时必须触发同等取消路径。
 
@@ -215,28 +216,33 @@ Prompt 安全边界拆分为两个对象：
 
 ### 6.1 系统启动
 
-系统初始化入口仍保留传统 `main`，但职责退化为运行时引导：
+系统初始化入口在当前 Uya 中仍使用常规 `export fn main() i32`。C 入口由 `std.runtime.entry` 自动注入，AIOS 运行时在 `main` 中显式完成引导：
 
 1. 加载模型权重。
 2. 初始化 `KVPool`。
 3. 初始化 `PhaseScheduler`。
-4. 注册所有 `@model_entry`。
+4. 构造并注册显式入口描述表。
 5. 启动持续运行的推理主循环。
 
-参考接口：
+MVP 实施约束如下：
 
 ```uya
-fn main() !i32 {
-    const default_model = try Model.load("model.gguf");
-    const kv_pool = try KVPool.init(layers: 32, max_context: 4096, total_slots: 8);
-    var scheduler = try Scheduler.init(default_model, kv_pool);
-    try scheduler.register_entries(@entry_registry);
-    try scheduler.serve();
+fn aios_bootstrap() !void {
+    // 1. 加载模型与设备后端
+    // 2. 初始化 KVPool / Scheduler / AlignmentEngine
+    // 3. 构造 EntryDesc 数组并显式注册
+    // 4. 进入 serve loop
+}
+
+export fn main() i32 {
+    aios_bootstrap() catch {
+        return 1;
+    };
     return 0;
 }
 ```
 
-MVP 中 `@entry_registry` 仅保存 `entry_id -> default_model` 的绑定关系。第二阶段再扩展为显式 `model_id`、路由策略和多模型调度。
+MVP 中入口表仅保存 `entry_id -> handler -> default_model` 的绑定关系，由普通运行时代码构造。第二阶段再扩展为显式 `model_id`、路由策略和多模型调度；若编译器未来支持自定义入口属性，再考虑自动生成注册表。
 
 ### 6.2 请求进入
 
@@ -246,7 +252,7 @@ MVP 中 `@entry_registry` 仅保存 `entry_id -> default_model` 的绑定关系�
 2. 选择一个已验证的 `VerifiedTemplate`。
 3. 将运行时输入绑定到模板，生成 `BoundPrompt`。
 4. 生成层创建 `InferenceJob`，绑定 `Session`、`job_id` 和 `default_model`。
-5. 调度器返回持有 `SessionLease` 的 `TokenStream`，并将 Job 放入 `Prefill` 队列。
+5. 调度器返回持有会话引用句柄的 `TokenStream`，并将 Job 放入 `Prefill` 队列。
 
 ### 6.3 Prefill 阶段
 
@@ -281,7 +287,7 @@ AIOS 需要将取消作为一等控制流，而不是隐含副作用：
 1. 取消来源包括用户手动停止、客户端断连、超时、资源仲裁和安全策略终止。
 2. 调度器通过 `job_id` 将 Job 标记为 `CancelPending`，并在当前 decode 步完成后停止继续生成。
 3. `TokenStream` 在取消后必须向调用方发出完成或取消事件，不能无限悬挂。
-4. 取消完成后，`SessionLease` 和 `KVCacheSlot` 引用计数递减；若会话已处于 `Closing` 且无活跃流，则进入回收路径。
+4. 取消完成后，运行时内部会话引用句柄和 `KVCacheSlot` 引用计数递减；若会话已处于 `Closing` 且无活跃流，则进入回收路径。
 
 ## 7. 子系统详细设计
 
@@ -304,7 +310,7 @@ AIOS 需要将取消作为一等控制流，而不是隐含副作用：
 
 ```uya
 interface Scheduler {
-    fn register_entries(self: &Self, registry: &EntryRegistry) !void;
+    fn register_entries(self: &Self, entries: &[EntryDesc]) !void;
     fn submit(self: &Self, job: &InferenceJob) !TokenStream;
     fn cancel(self: &Self, job_id: JobId) void;
     fn close_session(self: &Self, session_id: SessionId) void;
@@ -313,7 +319,7 @@ interface Scheduler {
 }
 ```
 
-`EntryRegistry` 在 MVP 中仅描述 `@model_entry` 到 `default_model` 的绑定关系；第二阶段再扩展为多模型映射和路由策略。
+`EntryDesc` 是普通运行时结构体，描述 `entry_id`、handler 和模型绑定。MVP 不依赖编译器自动生成 `EntryRegistry`；第二阶段再评估是否引入 `@model_entry` 语法糖或代码生成。
 
 ### 7.2 Tensor MMU
 
@@ -393,22 +399,30 @@ AIOS 认为提示词注入不是越界访问，而是合法输入触发的语义
 
 ### 8.2 编译期对齐验证
 
-Uya 类型系统需要区分“被验证的模板”和“运行时绑定后的 Prompt 实例”：
+MVP 阶段不把模板安全直接编码成新的 Uya 类型限定符，而是先用普通运行时结构体表达“已验证模板”和“已绑定 Prompt”：
 
 ```uya
-type VerifiedTemplate = template align NoInjection;
-type BoundPrompt = string align TemplateBound;
-type SafeOutput = string align Factual & Harmless;
+type TemplateId = u32;
 
-fn bind_prompt(template: VerifiedTemplate, user_input: &[const byte]) !BoundPrompt;
-fn generate_response(prompt: BoundPrompt) SafeOutput !error.JailbreakAttempt;
+struct VerifiedTemplate {
+    template_id: TemplateId,
+    template_bytes: &[const byte],
+}
+
+struct BoundPrompt {
+    template_id: TemplateId,
+    prompt_bytes: &[const byte],
+}
+
+fn bind_prompt(template: &VerifiedTemplate, user_input: &[const byte]) !BoundPrompt;
 ```
 
 编译期与运行时的职责边界如下：
 
-1. 编译期证明的是模板结构安全，即用户输入不能越过模板边界覆盖系统指令。
+1. MVP 中“模板结构安全”主要由模板装载器、启动期检查器和测试基线保证，而不是由语言新增 `align`/`template` 语法保证。
 2. 运行时 `bind_prompt` 只负责把动态输入安全绑定进已验证模板，不把用户输入本身宣称为“天然安全”。
 3. 语义层面的越狱、幻觉和有害内容仍然属于运行时 Alignment Engine 的职责。
+4. 第二阶段若 Uya 类型系统支持属性或证明携带，再把 `VerifiedTemplate`/`BoundPrompt` 上移为更强的静态约束。
 
 ### 8.3 运行时对齐引擎
 
@@ -418,50 +432,50 @@ fn generate_response(prompt: BoundPrompt) SafeOutput !error.JailbreakAttempt;
 2. 拒绝高风险采样结果并重采样。
 3. 在触发越狱模式时提前终止生成。
 
+下面的接口是运行时目标接口，不表示这些类型已经成为 Uya 语言内建：
+
 ```uya
 interface AlignmentEngine {
-    fn verify_prompt_template(template: &[byte]) !VerifiedTemplate;
-    fn bind_prompt(template: &VerifiedTemplate, input: &[const byte]) !BoundPrompt;
-    fn apply_alignment_filter(logits: &mut [f32], policy: &AlignmentPolicy) !void;
-    fn monitor_trajectory(checkpoints: &[HiddenState]) !TrajectorySafety;
+    fn verify_prompt_template(self: &Self, template: &[const byte]) !VerifiedTemplate;
+    fn bind_prompt(self: &Self, template: &VerifiedTemplate, input: &[const byte]) !BoundPrompt;
+    fn apply_alignment_filter(self: &Self, logits: &[f32], policy: &AlignmentPolicy) !void;
+    fn monitor_trajectory(self: &Self, checkpoints: &[TrajectoryCheckpoint]) !TrajectorySafety;
 }
 ```
 
 ### 8.4 Capability 语义权限
 
-Capability 从“文件/设备权限”进化到“语义操作权限”：
-
-```uya
-capability SamplingControl {
-    fn set_temperature(value: f32) void;
-    fn set_top_p(value: f32) void;
-    fn bypass_alignment_filter() !void;
-}
-```
+MVP 不新增 `capability SamplingControl { ... }` 一类语言语法，而是复用 `~/uya/uya` 现有 capability runtime，将“语义权限”落到 manifest、权限枚举和运行时校验：
 
 原则如下：
 
-1. 危险能力必须显式声明。
-2. 未声明能力在编译期拒绝。
-3. 默认禁止绕过对齐过滤器。
+1. 危险能力必须显式声明在 capability manifest 或等价策略对象中。
+2. MVP 中未声明能力由运行时 `capability_permission_require(...)` 拒绝，而不是由编译器新增关键字直接拒绝。
+3. `SamplingSetTemperature`、`SamplingSetTopP`、`SamplingBypassAlignment` 等权限应作为新的 permission id 纳入现有 capability 体系。
+4. 默认禁止绕过对齐过滤器，只有受信入口或运维通道能获得该权限。
 
 ## 9. Uya 语言映射
 
-### 9.1 `@model_entry`
+### 9.1 显式入口注册
 
-AIOS 以 `@model_entry` 取代传统“用户程序入口”：
+当前 Uya 没有 `@model_entry` 属性。MVP 采用“显式入口描述表 + 显式注册函数”来表达 AIOS 入口，后续再视编译器能力决定是否收敛为语法糖：
 
 ```uya
-@model_entry
-@async_fn
-fn chat(
-    prompt: &BoundPrompt,
-    session: &Session,
-    config: &InferenceConfig
-) !TokenStream;
+type EntryHandler = fn(prompt: &BoundPrompt, session: &Session, config: &InferenceConfig) Future<!TokenStream>;
+
+struct EntryDesc {
+    entry_id: &[const byte],
+    handler: EntryHandler,
+}
 ```
 
 其含义不是“从这里开始执行程序”，而是“注册一种可由推理运行时触发的语义处理入口”。对启用对齐合约的入口，`prompt` 应来自 `VerifiedTemplate -> BoundPrompt` 的绑定链路，而不是把任意原始用户字节直接视为安全输入。
+
+未来如果 Uya 支持自定义属性和编译期注册表生成，可以把这一机制收敛为：
+
+1. `@model_entry` 仅作为 `EntryDesc` 的声明语法糖。
+2. 编译器自动生成入口表。
+3. runtime 继续消费相同的 `EntryDesc` 抽象，而不是引入第二套入口模型。
 
 ### 9.2 显式 Session 生命周期
 
@@ -471,10 +485,10 @@ fn chat(
 
 生成天然是流式异步过程，因此需要：
 
-1. `@async_fn` 表达等待下一 token。
-2. `@frame` 固定异步帧地址，适配设备 DMA 和调度器引用。
-3. `TokenStream.next()` 作为最小消费接口。
-4. `TokenStream.close()` 作为取消和断连收敛点，并触发调度器释放相应 `SessionLease`。
+1. 继续复用现有 `@async_fn`、`Future<!T>`、`@await` 语义表达“等待下一 token”。
+2. `TokenStream.next()` 的 MVP 目标签名是 `Future<!TokenEvent>`，这样消费侧可以直接 `try @await stream.next()`。
+3. `@frame` 只承担当前 Uya 已支持的异步状态机帧职责，不承担入口注册或流对象建模职责。
+4. `TokenStream.close()` 作为取消和断连收敛点，并触发调度器释放相应的会话引用句柄。
 
 ### 9.4 错误联合
 
@@ -503,13 +517,15 @@ error SemanticLeak;
 Tensor<f16, [Batch:4, Seq:2048, Dim:4096], Device.NPU>
 ```
 
+该语法当前仅为目标形态，不属于现有 Uya 已实现能力。MVP 阶段先用普通结构体、shape 元数据和 runtime 校验承载张量信息。
+
 ## 10. 参考执行流程
 
 ### 10.1 系统启动流程
 
 1. `main` 加载模型和设备后端。
 2. 初始化 `KVPool`、`Scheduler`、`AlignmentEngine`。
-3. 自动注册全部 `@model_entry` 并绑定到 `default_model`。
+3. 构造并注册全部 `EntryDesc`，并统一绑定到 `default_model`。
 4. 进入 `serve()` 主循环。
 
 ### 10.2 单次请求流程
@@ -524,7 +540,7 @@ Tensor<f16, [Batch:4, Seq:2048, Dim:4096], Device.NPU>
    3. 采样。
    4. 输出到 `TokenStream`。
 6. `EOS`、取消、断连、超时或终止条件触发完成。
-7. 释放 `SessionLease`，再按策略提交会话状态到长期记忆或仅保留 KV。
+7. 释放运行时内部会话引用句柄，再按策略提交会话状态到长期记忆或仅保留 KV。
 
 ### 10.3 连续批处理循环
 
@@ -535,50 +551,37 @@ Tensor<f16, [Batch:4, Seq:2048, Dim:4096], Device.NPU>
 5. 回收完成或已取消 Job。
 6. 接纳新到达 Job 进入下一批次。
 
-## 11. MVP 实施范围
+## 11. 详细实施 TODO
 
-### 11.1 MVP 必做
+执行清单已拆分到独立文件 [aios.todo.md](./aios.todo.md)。该文件包含：
 
-1. 单模型单机运行时，所有 `@model_entry` 绑定 `default_model`。
-2. `Session` + `KVPool` + `PhaseScheduler`。
-3. `@model_entry` 注册机制。
-4. 流式 `TokenStream` 与显式取消链路。
-5. 基础 Alignment Engine：模板校验、logits 过滤、early stop。
-6. 权重区/激活区/KV 区三类张量内存管理。
+1. 带 checkbox 的任务清单。
+2. `Uya` 优先任务线。
+3. AIOS 核心运行时、对齐、安全、内存、测试与扩展任务。
+4. 每个任务的目标、依赖、产出物和验收标准。
 
-### 11.2 第二阶段
-
-1. KV 压缩与重要性驱动回收。
-2. 共享系统提示 KV 模板。
-3. RAG 与向量记忆接入。
-4. 多模型切换和 A/B 热更新。
-5. 投机解码。
-
-### 11.3 第三阶段
-
-1. 语义总线。
-2. 记忆图谱文件系统。
-3. 分布式推理与跨设备张量同步。
-4. 多 Agent 调度与协作安全。
+设计文档保留“为什么这样设计”和“系统抽象是什么”，执行层面的推进、打勾和阶段跟踪统一放到 `docs/aios.todo.md`。
 
 ## 12. 风险与开放问题
 
 ### 12.1 主要风险
 
-1. 采样层安全干预可能带来延迟抖动。
-2. KV 压缩策略若不稳定，可能显著损害生成质量。
-3. 连续批处理与多租户公平性存在天然冲突。
-4. 编译期对齐证明的可表达性和可维护性仍需验证。
+1. `Uya` 与 AIOS runtime 的边界若未提前冻结，后续每次接口调整都会导致设计和实现双向返工。
+2. 采样层安全干预可能带来首 token 时延和 decode 稳定性的额外抖动。
+3. KV 压缩或重要性评分若过早进入主链路，可能在没有基准的情况下破坏生成质量。
+4. 连续批处理、低延迟、资源公平性之间存在天然张力，需要基准测试而非直觉裁决。
+5. 若过早把 `@model_entry`、张量类型、静态对齐证明语言化，可能把原本能在 runtime 解决的问题升级为编译器阻塞项。
 
 ### 12.2 开放问题
 
-1. `AlignmentContract` 的形式化语法与证明边界如何定义。
-2. `Tensor` 类型系统在 Uya 中是内建还是库级实现。
-3. 长期记忆是以内核对象实现，还是以内核管理的用户态服务实现。
-4. 多模型协同场景下，`Session` 是否允许跨模型共享部分 KV 或隐藏状态。
+1. `AlignmentContract` 的形式化语法应停留在运行时策略对象，还是最终进入 Uya 证明系统。
+2. `Tensor` 类型系统更适合作为语言内建，还是先以库级 shape 元数据表达。
+3. 长期记忆应以内核对象、内核管理服务，还是独立用户态子系统实现。
+4. 多模型协同场景下，`Session` 是否允许共享部分 KV、隐藏状态或仅共享摘要。
+5. 共享系统提示 KV 模板是否会改变模板验证与 capability 权限边界。
 
 ## 13. 结论
 
-AIOS 的核心不是“让传统系统更会跑模型”，而是重写系统最小抽象：用 `InferenceJob` 替代进程，用 `Session`/`KVCache` 替代无结构内存块，用 `@model_entry` 替代传统用户入口，用采样层对齐替代单纯边界防御。Uya 提供了实现这一设计所需的语言基础，包括显式类型、错误联合、编译期证明、Capability 模型和低开销异步机制。
+AIOS 的核心不是“让传统系统更会跑模型”，而是重写系统最小抽象：用 `InferenceJob` 替代进程，用 `Session`/`KVCache` 替代无结构内存块，用显式入口描述表替代传统单一用户入口，用采样层对齐替代单纯边界防御。现有 Uya 已经提供了实现 MVP 所需的基本地基，包括显式类型、错误联合、现有 capability runtime 和低开销异步机制；真正需要谨慎处理的，不是“还能不能再发明一个语法”，而是先把语言边界与运行时边界稳定下来。
 
-从工程推进角度，AIOS 应先实现单机推理内核的最小闭环，再逐步扩展到记忆子系统、语义总线、多模型与多 Agent 协同。本文档定义的是该闭环的第一版详细设计基线。
+从工程推进角度，AIOS 应按“`Uya` 基线优先、单机闭环优先、运行时先于语法、验证先于扩展”的顺序推进。本文档现在不仅是设计基线，也是一份可直接拆分 issue 的详细 TODO 基线。
